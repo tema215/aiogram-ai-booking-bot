@@ -1,0 +1,15 @@
+.git
+.gitignore
+.venv
+venv
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.env
+credentials.json
+data/
+knowledge.txt
+.vscode
+.idea
+README.md
