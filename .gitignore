@@ -1,0 +1,24 @@
+# Секреты
+.env
+.env.*
+!.env.example
+credentials.json
+*.json
+!requirements.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# IDE / ОС
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Локальные данные / логи
+knowledge.txt
+*.log

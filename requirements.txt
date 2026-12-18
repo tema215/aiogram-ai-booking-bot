@@ -1,0 +1,6 @@
+aiogram>=3.13,<4
+pydantic-settings>=2.2,<3
+python-dotenv>=1.0
+openai>=1.30,<2
+gspread>=6.0
+google-auth>=2.20
