@@ -1,11 +1,5 @@
 """
-AI-сервис с историей диалога, системным промптом и Function Calling.
-
-Инструменты:
-    create_booking(name, phone, service, comment) — запись клиента:
-        1) пишет строку в Google Sheets;
-        2) уведомляет админа в Telegram;
-        3) возвращает модели JSON-результат.
+AI-сервис с историей в SQLite, системным промптом и Function Calling.
 """
 
 from __future__ import annotations
@@ -15,7 +9,7 @@ import html
 import json
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any
 
 from openai import (
     APIConnectionError,
@@ -27,6 +21,7 @@ from openai import (
 )
 
 from config import settings
+from services import db_service as db
 from services.sheets_service import save_booking
 
 if TYPE_CHECKING:
@@ -35,29 +30,21 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-# ---------------------------------------------------------------------------
-# Кастомные исключения
-# ---------------------------------------------------------------------------
-
 class AIServiceError(Exception):
-    """Базовая ошибка AI-сервиса."""
+    pass
 
 
 class AIServiceNetworkError(AIServiceError):
-    """Не удалось связаться с AI API (сеть/таймаут)."""
+    pass
 
 
 class AIServiceRateLimitError(AIServiceError):
-    """Превышен лимит запросов к AI API."""
+    pass
 
 
 class AIServiceAuthError(AIServiceError):
-    """Ошибка аутентификации в AI API (неверный ключ)."""
+    pass
 
-
-# ---------------------------------------------------------------------------
-# Константы и типы
-# ---------------------------------------------------------------------------
 
 MAX_HISTORY_MESSAGES = 10
 MAX_MESSAGE_CHARS = 4000
@@ -65,25 +52,10 @@ MAX_TOOL_ITERATIONS = 3
 
 _KNOWLEDGE_PATH = Path(__file__).resolve().parent.parent / "knowledge.txt"
 
-
-class ChatMessage(TypedDict):
-    role: str
-    content: str
-
-
-# ---------------------------------------------------------------------------
-# Состояние (in-memory)
-# ---------------------------------------------------------------------------
-
 _client: AsyncOpenAI | None = None
-_history: dict[int, list[dict[str, Any]]] = {}
 _user_locks: dict[int, asyncio.Lock] = {}
 _knowledge_cache: str | None = None
 
-
-# ---------------------------------------------------------------------------
-# Схема инструмента
-# ---------------------------------------------------------------------------
 
 CREATE_BOOKING_TOOL: dict[str, Any] = {
     "type": "function",
@@ -98,11 +70,8 @@ CREATE_BOOKING_TOOL: dict[str, Any] = {
             "properties": {
                 "name": {"type": "string", "description": "Имя клиента"},
                 "phone": {"type": "string", "description": "Номер телефона клиента"},
-                "service": {"type": "string", "description": "Услуга, на которую записывают"},
-                "comment": {
-                    "type": "string",
-                    "description": "Дополнительный комментарий (необязательно)",
-                },
+                "service": {"type": "string", "description": "Услуга"},
+                "comment": {"type": "string", "description": "Комментарий (необязательно)"},
             },
             "required": ["name", "phone", "service"],
             "additionalProperties": False,
@@ -110,10 +79,6 @@ CREATE_BOOKING_TOOL: dict[str, Any] = {
     },
 }
 
-
-# ---------------------------------------------------------------------------
-# Клиент, база знаний, системный промпт
-# ---------------------------------------------------------------------------
 
 def _get_client() -> AsyncOpenAI:
     global _client
@@ -157,25 +122,18 @@ def _build_system_prompt(knowledge: str) -> str:
         "2. Уточняй проблему клиента наводящими вопросами, если она не ясна.\n"
         "3. Пиши коротко, по делу, вежливо, без канцелярита.\n"
         "4. Когда клиент сообщил имя, номер телефона и услугу — вызови инструмент "
-        "create_booking. НЕ выдумывай данные — вызывай только если клиент их "
-        "действительно написал.\n"
-        "5. Поведение после вызова create_booking (поле 'status' в результате):\n"
+        "create_booking. НЕ выдумывай данные — вызывай только если клиент их написал.\n"
+        "5. Поведение после вызова create_booking (поле 'status'):\n"
         "   - status='ok'       → подтверди запись, повтори услугу и имя, поблагодари.\n"
-        "   - status='partial'  → извинись, скажи что данные переданы администратору, "
-        "но сохранить автоматически не удалось — с клиентом свяжутся.\n"
-        "   - status='error'    → извинись, скажи что запись не удалась из-за "
-        "технического сбоя, предложи попробовать позже или связаться с менеджером "
-        "напрямую. НЕ подтверждай запись как состоявшуюся.\n"
+        "   - status='partial'  → извинись: данные переданы администратору, но автосохранение "
+        "не удалось.\n"
+        "   - status='error'    → извинись за технический сбой, НЕ подтверждай запись.\n"
         "\n"
         "=== БАЗА ЗНАНИЙ / ПРАЙС ===\n"
         f"{knowledge or 'Информация временно недоступна.'}\n"
         "=== КОНЕЦ БАЗЫ ЗНАНИЙ ==="
     )
 
-
-# ---------------------------------------------------------------------------
-# История и блокировки
-# ---------------------------------------------------------------------------
 
 def _get_lock(user_id: int) -> asyncio.Lock:
     lock = _user_locks.get(user_id)
@@ -185,21 +143,11 @@ def _get_lock(user_id: int) -> asyncio.Lock:
     return lock
 
 
-def _trim(history: list[dict[str, Any]]) -> None:
-    if len(history) > MAX_HISTORY_MESSAGES:
-        del history[: len(history) - MAX_HISTORY_MESSAGES]
-
-
 def _sanitize(text: str) -> str:
     return text[:MAX_MESSAGE_CHARS]
 
 
-# ---------------------------------------------------------------------------
-# Вызов API (единая точка обёртки над исключениями openai)
-# ---------------------------------------------------------------------------
-
 async def _call_completions(client: AsyncOpenAI, messages: list[dict[str, Any]]):
-    """Обёртка над `chat.completions.create` с переводом исключений openai в наши."""
     try:
         return await client.chat.completions.create(
             model=settings.openai_model,
@@ -221,33 +169,50 @@ async def _call_completions(client: AsyncOpenAI, messages: list[dict[str, Any]])
         raise AIServiceError(f"Unexpected AI error: {exc}") from exc
 
 
-# ---------------------------------------------------------------------------
-# Выполнение инструментов
-# ---------------------------------------------------------------------------
-
 async def _notify_admin(
     bot: "Bot | None",
     *,
+    booking_id: int | None,
     user_id: int,
     username: str | None,
     name: str,
     phone: str,
     service: str,
     comment: str,
+    sheets_saved: bool,
 ) -> bool:
     if bot is None or not settings.admin_chat_id:
         return False
 
+    status_line = "✅ Сохранено в Sheets" if sheets_saved else "⚠️ Не сохранено в Sheets"
     text = (
-        "📅 <b>Новая запись</b>\n"
+        f"📅 <b>Новая запись #{booking_id or '—'}</b>\n"
         f"👤 Имя: {html.escape(name)}\n"
         f"📞 Телефон: {html.escape(phone)}\n"
         f"🛠 Услуга: {html.escape(service)}\n"
         f"💬 Комментарий: {html.escape(comment) if comment else '—'}\n"
-        f"🆔 Клиент: {html.escape(username or str(user_id))}"
+        f"🆔 Клиент: {html.escape(username or str(user_id))}\n"
+        f"📊 Статус: {status_line}"
     )
+
+    reply_markup = None
+    if not sheets_saved and booking_id:
+        from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+        reply_markup = InlineKeyboardMarkup(
+            inline_keyboard=[[
+                InlineKeyboardButton(
+                    text="🔁 Повторить запись в Sheets",
+                    callback_data=f"admin:retry_sheet:{booking_id}",
+                )
+            ]]
+        )
+
     try:
-        await bot.send_message(chat_id=settings.admin_chat_id, text=text)
+        await bot.send_message(
+            chat_id=settings.admin_chat_id,
+            text=text,
+            reply_markup=reply_markup,
+        )
         return True
     except Exception:
         logger.exception("Не удалось уведомить админа (chat_id=%s)", settings.admin_chat_id)
@@ -272,6 +237,21 @@ async def _run_create_booking(
             ensure_ascii=False,
         )
 
+    # 1) Всегда сохраняем в локальную БД — чтобы админ видел запись даже при сбое Sheets
+    booking_id: int | None = None
+    try:
+        booking_id = await db.save_booking(
+            user_id=user_id,
+            username=username,
+            name=name,
+            phone=phone,
+            service=service,
+            comment=comment,
+        )
+    except Exception:
+        logger.exception("Не удалось сохранить запись в локальную БД")
+
+    # 2) Пытаемся записать в Google Sheets
     saved = False
     try:
         await save_booking(
@@ -286,20 +266,30 @@ async def _run_create_booking(
     except Exception:
         logger.exception("Ошибка записи в Google Sheets для user_id=%s", user_id)
 
+    # 3) Уведомляем админа в Telegram
     notified = await _notify_admin(
         bot,
+        booking_id=booking_id,
         user_id=user_id,
         username=username,
         name=name,
         phone=phone,
         service=service,
         comment=comment,
+        sheets_saved=saved,
     )
 
-    # Итоговый статус для модели:
-    #   ok      — запись сохранена в таблицу;
-    #   partial — в таблицу не сохранили, но админ уведомлён;
-    #   error   — не сохранили и не уведомили (совсем плохо).
+    # 4) Обновляем флаги в БД
+    if booking_id is not None:
+        try:
+            await db.update_booking_flags(
+                booking_id,
+                sheets_saved=saved,
+                admin_notified=notified,
+            )
+        except Exception:
+            logger.exception("Не удалось обновить флаги записи #%s", booking_id)
+
     if saved:
         status = "ok"
     elif notified:
@@ -340,10 +330,6 @@ async def _execute_tool(
     return json.dumps({"status": "error", "message": f"unknown tool: {tool_name}"})
 
 
-# ---------------------------------------------------------------------------
-# Публичный API
-# ---------------------------------------------------------------------------
-
 async def get_ai_response(
     user_id: int,
     prompt: str,
@@ -351,12 +337,6 @@ async def get_ai_response(
     bot: "Bot | None" = None,
     username: str | None = None,
 ) -> str:
-    """
-    Ответ AI с учётом истории и Function Calling.
-
-    :raises AIServiceNetworkError | AIServiceRateLimitError |
-            AIServiceAuthError   | AIServiceError
-    """
     prompt = _sanitize(prompt.strip())
     if not prompt:
         return "Пожалуйста, напишите ваш вопрос."
@@ -365,9 +345,8 @@ async def get_ai_response(
     system_prompt = _build_system_prompt(_load_knowledge())
 
     async with _get_lock(user_id):
-        history = _history.setdefault(user_id, [])
-        history.append({"role": "user", "content": prompt})
-        _trim(history)
+        await db.add_message(user_id, username, "user", prompt)
+        history = await db.get_recent_messages(user_id, MAX_HISTORY_MESSAGES)
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
@@ -385,7 +364,6 @@ async def get_ai_response(
                     final_content = (choice.content or "").strip()
                     break
 
-                # Сообщение ассистента с tool_calls
                 messages.append(
                     {
                         "role": "assistant",
@@ -404,7 +382,6 @@ async def get_ai_response(
                     }
                 )
 
-                # Выполняем инструменты и возвращаем результаты
                 for tc in choice.tool_calls:
                     logger.info(
                         "Tool call user_id=%s: %s(%s)",
@@ -430,23 +407,15 @@ async def get_ai_response(
             if not final_content:
                 final_content = "Извините, не удалось сформулировать ответ."
 
-            history.append({"role": "assistant", "content": final_content})
-            _trim(history)
-
+            await db.add_message(user_id, username, "assistant", final_content)
             return final_content
 
         except Exception:
-            # Откат последнего сообщения пользователя — история остаётся консистентной.
-            if history and history[-1]["role"] == "user":
-                history.pop()
+            await db.delete_last_user_message(user_id)
             raise
 
 
 async def reset_history(user_id: int) -> None:
     async with _get_lock(user_id):
-        _history.pop(user_id, None)
+        await db.clear_messages(user_id)
     logger.info("История пользователя %s сброшена", user_id)
-
-
-def get_history_length(user_id: int) -> int:
-    return len(_history.get(user_id, []))

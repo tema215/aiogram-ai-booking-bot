@@ -1,4 +1,5 @@
 import asyncio
+import html
 import logging
 
 from aiogram import Bot, F, Router
@@ -6,6 +7,8 @@ from aiogram.enums import ChatAction
 from aiogram.filters import Command, CommandStart
 from aiogram.types import Message
 
+from config import settings
+from services import db_service as db
 from services.ai_service import (
     AIServiceError,
     AIServiceNetworkError,
@@ -17,11 +20,6 @@ from services.ai_service import (
 logger = logging.getLogger(__name__)
 
 router = Router(name="user_router")
-
-
-# ---------------------------------------------------------------------------
-# Тексты ответов
-# ---------------------------------------------------------------------------
 
 WELCOME_TEXT = (
     "👋 Здравствуйте! Я — администратор компании.\n\n"
@@ -44,33 +42,18 @@ CONTACT_REPLY = (
     "так я смогу помочь точнее."
 )
 
-ERR_NETWORK = (
-    "⚠️ Не удалось связаться с сервисом. "
-    "Проверьте соединение и попробуйте через минуту."
-)
-ERR_RATE_LIMIT = (
-    "⚠️ Слишком много запросов. Подождите немного и повторите, пожалуйста."
-)
-ERR_SERVICE = (
-    "⚠️ Сервис временно недоступен. Попробуйте, пожалуйста, чуть позже."
-)
-ERR_UNEXPECTED = (
-    "⚠️ Произошла непредвиденная ошибка. "
-    "Попробуйте ещё раз или напишите чуть позже."
+AI_DISABLED_REPLY = (
+    "⏸ ИИ-ассистент временно отключён администратором. "
+    "Ваше сообщение передано менеджеру — скоро с вами свяжутся."
 )
 
+ERR_NETWORK = "⚠️ Не удалось связаться с сервисом. Проверьте соединение и попробуйте через минуту."
+ERR_RATE_LIMIT = "⚠️ Слишком много запросов. Подождите немного и повторите, пожалуйста."
+ERR_SERVICE = "⚠️ Сервис временно недоступен. Попробуйте, пожалуйста, чуть позже."
+ERR_UNEXPECTED = "⚠️ Произошла непредвиденная ошибка. Попробуйте ещё раз или напишите чуть позже."
 
-# ---------------------------------------------------------------------------
-# Фоновая задача: «печатает…» пока генерируется ответ
-# ---------------------------------------------------------------------------
 
 async def _keep_typing(bot: Bot, chat_id: int, interval: float = 4.0) -> None:
-    """
-    Поддерживает статус «печатает...» до отмены задачи.
-
-    Telegram сбрасывает статус через ~5 секунд, поэтому пингуем каждые 4 с.
-    После 3 подряд ошибок (например, чат удалён) — выходим, чтобы не спамить логи.
-    """
     failures = 0
     try:
         while True:
@@ -80,19 +63,30 @@ async def _keep_typing(bot: Bot, chat_id: int, interval: float = 4.0) -> None:
             except Exception:
                 failures += 1
                 if failures >= 3:
-                    logger.debug("Typing indicator отключён для chat_id=%s", chat_id)
                     return
             await asyncio.sleep(interval)
     except asyncio.CancelledError:
         return
 
 
-# ---------------------------------------------------------------------------
-# Общая логика обработки текста
-# ---------------------------------------------------------------------------
+async def _forward_to_admin(message: Message, text: str) -> None:
+    if not settings.admin_chat_id or not message.bot or not message.from_user:
+        return
+    try:
+        await message.bot.send_message(
+            chat_id=settings.admin_chat_id,
+            text=(
+                "⏸ <b>ИИ выключен — входящее сообщение</b>\n"
+                f"👤 @{html.escape(message.from_user.username or '—')} "
+                f"(<code>{message.from_user.id}</code>)\n\n"
+                f"{html.escape(text)}"
+            ),
+        )
+    except Exception:
+        logger.exception("Не удалось переслать сообщение админу")
+
 
 async def _process_text(message: Message) -> None:
-    """Обрабатывает текст (из message.text или из message.caption)."""
     if not message.from_user or not message.bot:
         return
 
@@ -102,6 +96,12 @@ async def _process_text(message: Message) -> None:
 
     user_id = message.from_user.id
     username = message.from_user.username
+
+    if not await db.get_ai_enabled():
+        await db.add_message(user_id, username, "user", text)
+        await message.answer(AI_DISABLED_REPLY)
+        await _forward_to_admin(message, text)
+        return
 
     typing_task = asyncio.create_task(_keep_typing(message.bot, message.chat.id))
     try:
@@ -134,18 +134,11 @@ async def _process_text(message: Message) -> None:
     try:
         await message.answer(ai_response)
     except Exception:
-        logger.exception(
-            "Не удалось отправить ответ пользователю (chat_id=%s)", message.chat.id
-        )
+        logger.exception("Не удалось отправить ответ (chat_id=%s)", message.chat.id)
 
-
-# ---------------------------------------------------------------------------
-# Команды
-# ---------------------------------------------------------------------------
 
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
-    logger.info("Start от user_id=%s", message.from_user.id if message.from_user else None)
     await message.answer(WELCOME_TEXT)
 
 
@@ -156,23 +149,14 @@ async def cmd_reset(message: Message) -> None:
     await message.answer("🧹 Контекст диалога сброшен. Можем начать заново.")
 
 
-# ---------------------------------------------------------------------------
-# Текстовые сообщения
-# ---------------------------------------------------------------------------
-
 @router.message(F.text)
 async def handle_text(message: Message) -> None:
     await _process_text(message)
 
 
-# ---------------------------------------------------------------------------
-# Non-text сообщения
-# ---------------------------------------------------------------------------
-
 @router.message(F.photo)
 async def handle_photo(message: Message) -> None:
     if message.caption:
-        # Фото с подписью — обрабатываем подпись как текст.
         await _process_text(message)
     else:
         await message.answer(NON_TEXT_REPLY)
@@ -209,10 +193,6 @@ async def handle_media(message: Message) -> None:
 async def handle_location_contact(message: Message) -> None:
     await message.answer(CONTACT_REPLY)
 
-
-# ---------------------------------------------------------------------------
-# Фолбэк для всех прочих сообщений (опросы, dice, игры и т.п.)
-# ---------------------------------------------------------------------------
 
 @router.message()
 async def handle_other(message: Message) -> None:

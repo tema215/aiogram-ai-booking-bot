@@ -1,20 +1,14 @@
-"""
-Запись записей клиентов в Google Sheets через gspread.
-
-Синхронные вызовы gspread обёрнуты в asyncio.to_thread, чтобы не блокировать
-event loop. Клиент и worksheet инициализируются лениво (singleton).
-"""
-
 from __future__ import annotations
 
 import asyncio
 import logging
 from datetime import datetime, timezone
+from pathlib import Path
 
 import gspread
 from google.oauth2.service_account import Credentials
 
-from config import settings
+from config import BASE_DIR, settings
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +28,13 @@ _header_checked = False
 _sheet_lock = asyncio.Lock()
 
 
+def _resolve_credentials_path() -> Path:
+    path = Path(settings.google_credentials_path)
+    if not path.is_absolute():
+        path = BASE_DIR / path
+    return path
+
+
 def _get_worksheet_sync() -> gspread.Worksheet:
     global _worksheet
     if _worksheet is not None:
@@ -42,10 +43,11 @@ def _get_worksheet_sync() -> gspread.Worksheet:
     if not settings.google_sheets_id:
         raise RuntimeError("GOOGLE_SHEETS_ID не задан")
 
-    creds = Credentials.from_service_account_file(
-        settings.google_credentials_path,
-        scopes=_SCOPES,
-    )
+    creds_path = _resolve_credentials_path()
+    if not creds_path.exists():
+        raise FileNotFoundError(f"Файл ключа Google не найден: {creds_path}")
+
+    creds = Credentials.from_service_account_file(str(creds_path), scopes=_SCOPES)
     client = gspread.authorize(creds)
     _worksheet = client.open_by_key(settings.google_sheets_id).sheet1
     logger.info("Google Sheets: подключение к %s", settings.google_sheets_id)
@@ -76,11 +78,6 @@ async def save_booking(
     service: str,
     comment: str = "",
 ) -> None:
-    """
-    Добавляет строку-запись в Google Sheets.
-
-    :raises: любое исключение gspread — вызывающий код (ai_service) его обработает.
-    """
     row = [
         datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
         str(user_id),

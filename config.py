@@ -15,7 +15,7 @@ class Settings(BaseSettings):
 
     # Telegram
     bot_token: str
-    admin_chat_id: int = 0  # куда слать уведомления о записях
+    admin_chat_id: int = 0
 
     # AI (OpenAI-совместимый API)
     openai_api_key: str
@@ -25,6 +25,9 @@ class Settings(BaseSettings):
     # Google Sheets
     google_sheets_id: str = ""
     google_credentials_path: str = "credentials.json"
+
+    # База данных SQLite
+    db_path: str = "data/bot.db"
 
     # Логирование
     log_level: str = "INFO"
